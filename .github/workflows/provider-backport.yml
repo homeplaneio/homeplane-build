@@ -1,0 +1,55 @@
+# Reusable backport workflows for homeplane providers: `on-merge` opens a
+# backport PR for merged PRs labelled "backport release-x.y"; `on-command`
+# reacts to a /backport comment.
+name: Provider Backport
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: '"merge" (pull_request_target closed) or "command" (issue_comment).'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  on-merge:
+    runs-on: ubuntu-24.04
+    if: inputs.mode == 'merge' && github.event.pull_request.merged
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Open Backport PR
+        uses: zeebe-io/backport-action@8560fb503c275d433c56f05a2f64850093baa9f7 # v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          github_workspace: ${{ github.workspace }}
+
+  on-command:
+    runs-on: ubuntu-24.04
+    if: inputs.mode == 'command' && github.event.issue.pull_request && startsWith(github.event.comment.body, '/backport')
+    steps:
+      - name: Extract Command
+        id: command
+        uses: xt0rted/slash-command-action@v2
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          command: backport
+          reaction: "true"
+          reaction-type: "eyes"
+          allow-edits: "false"
+          permission-level: write
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Open Backport PR
+        uses: zeebe-io/backport-action@8560fb503c275d433c56f05a2f64850093baa9f7 # v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          github_workspace: ${{ github.workspace }}

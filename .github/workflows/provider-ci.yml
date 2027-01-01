@@ -1,0 +1,149 @@
+# Reusable CI for homeplane providers. Callers pass `project-name` (or let
+# it default to the repository name) and inherit secrets:
+#
+#   jobs:
+#     ci:
+#       uses: homeplaneio/homeplane-build/.github/workflows/provider-ci.yml@v1
+#       secrets: inherit
+#
+# Tool versions are workflow inputs with defaults — the old per-repo ci.yml
+# grepped them out of the Makefile; keep the Makefile values in sync when
+# overriding here.
+name: Provider CI
+
+on:
+  workflow_call:
+    inputs:
+      project-name:
+        description: Provider name (defaults to the repository name).
+        type: string
+        default: ''
+      golangci-lint-version:
+        description: golangci-lint version (without leading v).
+        type: string
+        default: '2.15.0'
+      crossplane-cli-version:
+        description: crossplane CLI version (with leading v).
+        type: string
+        default: 'v2.5.0'
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v${{ inputs.golangci-lint-version }}
+
+  generate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Generate
+        run: make generate
+      - name: Ensure generated code is committed
+        run: git diff --exit-code
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Test
+        run: go test -covermode=count -coverprofile=coverage.txt ./...
+
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build
+        run: make build
+
+  rbac:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check DRA RBAC matches the canonical template
+        run: |
+          PROJECT_NAME="${{ inputs.project-name }}"
+          [ -n "$PROJECT_NAME" ] || PROJECT_NAME="${{ github.event.repository.name }}"
+          if [ ! -f examples/install/rbac.yaml ]; then
+            echo "::warning::examples/install/rbac.yaml missing (required for DRA providers)"
+            exit 0
+          fi
+          curl -fsSL "https://raw.githubusercontent.com/homeplaneio/homeplane-runtime/main/rbac/provider-rbac.yaml.tmpl" -o /tmp/rbac.tmpl \
+            || { echo "::warning::cannot fetch RBAC template, skipping"; exit 0; }
+          sed "s/{{PROVIDER}}/${PROJECT_NAME}/g" /tmp/rbac.tmpl > /tmp/rbac.want
+          diff -u /tmp/rbac.want examples/install/rbac.yaml
+
+  publish:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    needs: [lint, generate, test, build]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Install crossplane CLI
+        run: |
+          VERSION="${{ inputs.crossplane-cli-version }}"
+          curl -fsSL "https://cli.crossplane.io/stable/${VERSION}/bin/linux_amd64/crossplane" -o /usr/local/bin/crossplane
+          chmod +x /usr/local/bin/crossplane
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Determine project and version
+        id: meta
+        run: |
+          PROJECT_NAME="${{ inputs.project-name }}"
+          [ -n "$PROJECT_NAME" ] || PROJECT_NAME="${{ github.event.repository.name }}"
+          echo "project=${PROJECT_NAME}" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "version=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=v0.0.0-$(echo "${GITHUB_SHA}" | cut -c1-8)" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build packages (amd64 + arm64)
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          make image xpkg.build PLATFORM_ARCH=amd64 OUTPUT_DIR=_output/amd64 VERSION="$VERSION"
+          make image xpkg.build PLATFORM_ARCH=arm64 OUTPUT_DIR=_output/arm64 VERSION="$VERSION"
+      - name: Push multi-arch package (ghcr)
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          PROJECT_NAME: ${{ steps.meta.outputs.project }}
+        run: |
+          crossplane xpkg push \
+            --package-files="_output/amd64/${PROJECT_NAME}-${VERSION}.xpkg,_output/arm64/${PROJECT_NAME}-${VERSION}.xpkg" \
+            "ghcr.io/homeplaneio/${PROJECT_NAME}:${VERSION}"
