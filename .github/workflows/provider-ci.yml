@@ -83,7 +83,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Check DRA RBAC matches the canonical template
+      - name: Check DRA RBAC covers the canonical template
+        # Coverage, not equality: every rule in the template must be granted
+        # by the repo's rbac.yaml, but providers may add rules (secret
+        # write-back, ConfigMap injection) and word comments their own way.
         run: |
           PROJECT_NAME="${{ inputs.project-name }}"
           [ -n "$PROJECT_NAME" ] || PROJECT_NAME="${{ github.event.repository.name }}"
@@ -94,7 +97,42 @@ jobs:
           curl -fsSL "https://raw.githubusercontent.com/homeplaneio/homeplane-runtime/main/rbac/provider-rbac.yaml.tmpl" -o /tmp/rbac.tmpl \
             || { echo "::warning::cannot fetch RBAC template, skipping"; exit 0; }
           sed "s/{{PROVIDER}}/${PROJECT_NAME}/g" /tmp/rbac.tmpl > /tmp/rbac.want
-          diff -u /tmp/rbac.want examples/install/rbac.yaml
+          python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet pyyaml
+          python3 - <<'EOF'
+          import sys, yaml
+
+          def load(path):
+              roles, bindings = [], []
+              with open(path) as f:
+                  for doc in yaml.safe_load_all(f):
+                      if not doc:
+                          continue
+                      if doc.get("kind") == "ClusterRole":
+                          roles.extend(doc.get("rules") or [])
+                      elif doc.get("kind") == "ClusterRoleBinding":
+                          bindings.append(doc)
+              return roles, bindings
+
+          want_rules, want_bindings = load("/tmp/rbac.want")
+          got_rules, got_bindings = load("examples/install/rbac.yaml")
+
+          def covered(w, g):
+              return (set(w.get("apiGroups", [])) <= set(g.get("apiGroups", []))
+                      and set(w.get("resources", [])) <= set(g.get("resources", []))
+                      and set(w.get("verbs", [])) <= set(g.get("verbs", [])))
+
+          missing = [w for w in want_rules
+                     if not any(covered(w, g) for g in got_rules)]
+          if missing:
+              print("examples/install/rbac.yaml is missing required DRA rules:")
+              for m in missing:
+                  print(f"  {m}")
+              sys.exit(1)
+          if want_bindings and not got_bindings:
+              print("examples/install/rbac.yaml has no ClusterRoleBinding")
+              sys.exit(1)
+          print("all required DRA rules granted (extra rules are allowed)")
+          EOF
 
   publish:
     runs-on: ubuntu-24.04
